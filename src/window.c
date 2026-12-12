@@ -5,31 +5,52 @@
  * windowed-mode blits land at 0,0 of our virtual primary surface), and mouse
  * messages are converted from real window pixels back into game pixels.
  * Meanwhile the real window is borderless/fullscreen (or a resizable window)
- * and each finished frame is scaled into it with GDI.
+ * and each finished frame is scaled into it by present.c.
  */
 #include "rf.h"
 
 HWND g_hwnd;
 int  g_gameW = 800, g_gameH = 600;
+RFLayout g_layout;
 
 static WNDPROC g_gameProc;     /* the engine's own window procedure */
 static int     g_curMode;      /* MODE_* currently in use (Alt+Enter changes it) */
-static RECT    g_view;         /* where the picture goes, in client pixels */
-static int     g_clientW, g_clientH;
 static int     g_active;
 static int     g_placing;      /* inside our own SetWindowPos */
 static int     g_clipped;      /* we confined the cursor (so we must release it) */
 
-static IDirectDrawSurface *g_pending;  /* frame waiting to be shown */
-static IDirectDrawSurface *g_last;     /* last frame shown (for repaints) */
-static DWORD   g_lastPresent;
-
 /* ---- layout ------------------------------------------------------------ */
+
+/* The 4:3 picture inside a w x h area, for the current Scaling= mode. */
+static void PlacePicture(int w, int h, RECT *v)
+{
+    int vw, vh;
+
+    if (g_cfg.scaling == SCALE_STRETCH) {
+        vw = w;
+        vh = h;
+    } else if (g_cfg.scaling == SCALE_INTEGER && w >= g_gameW && h >= g_gameH) {
+        int s = w / g_gameW < h / g_gameH ? w / g_gameW : h / g_gameH;
+        vw = g_gameW * s;
+        vh = g_gameH * s;
+    } else if ((double)w / h > (double)g_gameW / g_gameH) {
+        vh = h;
+        vw = MulDiv(h, g_gameW, g_gameH);
+    } else {
+        vw = w;
+        vh = MulDiv(w, g_gameH, g_gameW);
+    }
+    v->left = (w - vw) / 2;
+    v->top = (h - vh) / 2;
+    v->right = v->left + vw;
+    v->bottom = v->top + vh;
+}
 
 static void UpdateLayout(void)
 {
+    RFLayout *L = &g_layout;
     RECT rc;
-    int cw, ch, vw, vh;
+    int cw, ch, rw, rh;
 
     if (!g_hwnd || !GetClientRect(g_hwnd, &rc))
         return;
@@ -37,28 +58,49 @@ static void UpdateLayout(void)
     ch = rc.bottom - rc.top;
     if (cw <= 0 || ch <= 0)
         return;  /* minimised */
-    g_clientW = cw;
-    g_clientH = ch;
+    L->clientW = cw;
+    L->clientH = ch;
 
-    if (g_cfg.scaling == SCALE_STRETCH) {
-        vw = cw;
-        vh = ch;
-    } else if (g_cfg.scaling == SCALE_INTEGER && cw >= g_gameW && ch >= g_gameH) {
-        int s = cw / g_gameW < ch / g_gameH ? cw / g_gameW : ch / g_gameH;
-        vw = g_gameW * s;
-        vh = g_gameH * s;
-    } else if ((double)cw / ch > (double)g_gameW / g_gameH) {
-        vh = ch;
-        vw = MulDiv(ch, g_gameW, g_gameH);
+    /* Resolution= renders the picture at exactly that size (GPU renderer);
+     * otherwise the canvas is simply the client area */
+    if (g_cfg.resW && RF_UsingGpu()) {
+        L->canvasW = g_cfg.resW;
+        L->canvasH = g_cfg.resH;
     } else {
-        vw = cw;
-        vh = MulDiv(cw, g_gameH, g_gameW);
+        L->canvasW = cw;
+        L->canvasH = ch;
     }
-    g_view.left = (cw - vw) / 2;
-    g_view.top = (ch - vh) / 2;
-    g_view.right = g_view.left + vw;
-    g_view.bottom = g_view.top + vh;
+
+    /* fit the canvas into the client area, keeping its shape */
+    if (L->canvasW == cw && L->canvasH == ch) {
+        SetRect(&L->canvasRect, 0, 0, cw, ch);
+    } else if ((double)cw / ch > (double)L->canvasW / L->canvasH) {
+        rh = ch;
+        rw = MulDiv(ch, L->canvasW, L->canvasH);
+        SetRect(&L->canvasRect, (cw - rw) / 2, 0, (cw - rw) / 2 + rw, ch);
+    } else {
+        rw = cw;
+        rh = MulDiv(cw, L->canvasH, L->canvasW);
+        SetRect(&L->canvasRect, 0, (ch - rh) / 2, cw, (ch - rh) / 2 + rh);
+    }
+
+    PlacePicture(L->canvasW, L->canvasH, &L->view);
+
+    /* the picture in client pixels, for the mouse */
+    rw = L->canvasRect.right - L->canvasRect.left;
+    rh = L->canvasRect.bottom - L->canvasRect.top;
+    L->viewClient.left   = L->canvasRect.left + MulDiv(L->view.left, rw, L->canvasW);
+    L->viewClient.right  = L->canvasRect.left + MulDiv(L->view.right, rw, L->canvasW);
+    L->viewClient.top    = L->canvasRect.top + MulDiv(L->view.top, rh, L->canvasH);
+    L->viewClient.bottom = L->canvasRect.top + MulDiv(L->view.bottom, rh, L->canvasH);
     RF_BorderInvalidate();
+}
+
+void RF_RefreshLayout(void)
+{
+    UpdateLayout();
+    if (g_hwnd)
+        InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
 static void UpdateCursorClip(void)
@@ -76,8 +118,8 @@ static void UpdateCursorClip(void)
         g_clipped = 0;
         return;
     }
-    a.x = g_view.left;  a.y = g_view.top;
-    b.x = g_view.right; b.y = g_view.bottom;
+    a.x = g_layout.viewClient.left;  a.y = g_layout.viewClient.top;
+    b.x = g_layout.viewClient.right; b.y = g_layout.viewClient.bottom;
     ClientToScreen(g_hwnd, &a);
     ClientToScreen(g_hwnd, &b);
     SetRect(&r, a.x, a.y, b.x, b.y);
@@ -105,7 +147,20 @@ static void ComputePlacement(DWORD *style, DWORD *exStyle, RECT *r)
         int cw, ch, w, h;
         RECT a;
 
-        if (g_cfg.windowScale > 0) {
+        if (g_cfg.resW) {
+            /* Resolution= sets the window's size (shrunk to fit if needed) */
+            cw = g_cfg.resW;
+            ch = g_cfg.resH;
+            if (cw > workW * 95 / 100 || ch > workH * 95 / 100) {
+                if ((double)cw / ch > (double)workW / workH) {
+                    ch = MulDiv(ch, workW * 95 / 100, cw);
+                    cw = workW * 95 / 100;
+                } else {
+                    cw = MulDiv(cw, workH * 95 / 100, ch);
+                    ch = workH * 95 / 100;
+                }
+            }
+        } else if (g_cfg.windowScale > 0) {
             cw = g_gameW * g_cfg.windowScale;
             ch = g_gameH * g_cfg.windowScale;
         } else {
@@ -177,115 +232,17 @@ void RF_SetGameSize(int w, int h)
     ApplyPlacement(1);
 }
 
-/* ---- presenting -------------------------------------------------------- */
-
-/* Once a minute: frames shown and GDI/USER handle counts. Steady numbers
- * over a long session mean nothing is leaking. */
-static void LogHealth(void)
-{
-    static DWORD frames, since;
-    DWORD now = GetTickCount();
-    frames++;
-    if (!since)
-        since = now;
-    if (now - since >= 60000) {
-        HANDLE me = GetCurrentProcess();
-        double avg, worst;
-        unsigned long updates;
-        RF_BorderStats(&avg, &worst, &updates);
-        RF_Log("Health: %lu frames in the last minute, GDI objects %lu, USER objects %lu, "
-               "border %lu updates avg %.2f ms max %.2f ms",
-               frames, GetGuiResources(me, GR_GDIOBJECTS), GetGuiResources(me, GR_USEROBJECTS),
-               updates, avg, worst);
-        frames = 0;
-        since = now;
-    }
-}
-
-void RF_Present(IDirectDrawSurface *src)
-{
-    HDC sdc, wdc;
-    int vw, vh;
-
-    if (!g_hwnd || !src || IsIconic(g_hwnd))
-        return;
-    if (!g_clientW)
-        UpdateLayout();
-    if (RF_SurfGetDC(src, &sdc) != DD_OK)
-        return;
-    wdc = GetDC(g_hwnd);
-    if (wdc) {
-        vw = g_view.right - g_view.left;
-        vh = g_view.bottom - g_view.top;
-        if (vw == g_gameW && vh == g_gameH) {
-            BitBlt(wdc, g_view.left, g_view.top, vw, vh, sdc, 0, 0, SRCCOPY);
-        } else {
-            if (g_cfg.scaling == SCALE_SMOOTH) {
-                SetStretchBltMode(wdc, HALFTONE);
-                SetBrushOrgEx(wdc, 0, 0, NULL);
-            } else {
-                SetStretchBltMode(wdc, COLORONCOLOR);
-            }
-            StretchBlt(wdc, g_view.left, g_view.top, vw, vh, sdc, 0, 0, g_gameW, g_gameH, SRCCOPY);
-        }
-        RF_BorderDraw(wdc, sdc, g_gameW, g_gameH, &g_view, g_clientW, g_clientH);
-        ReleaseDC(g_hwnd, wdc);
-    }
-    RF_SurfReleaseDC(src, sdc);
-    g_last = src;
-    g_lastPresent = GetTickCount();
-    LogHealth();
-}
-
-void RF_MarkPending(IDirectDrawSurface *src)
-{
-    g_pending = src;
-    /* Safety net in case the engine stops pumping messages for a while. */
-    if (GetTickCount() - g_lastPresent > 50)
-        RF_FlushPending();
-}
-
-void RF_FlushPending(void)
-{
-    IDirectDrawSurface *s = g_pending;
-    if (s) {
-        g_pending = NULL;
-        RF_Present(s);
-    }
-}
-
-void RF_ForgetSurface(IDirectDrawSurface *s)
-{
-    if (g_pending == s) g_pending = NULL;
-    if (g_last == s)    g_last = NULL;
-}
-
-void RF_WaitVSync(void)
-{
-    static HRESULT (WINAPI *pDwmFlush)(void);
-    static int tried;
-    if (!g_cfg.vsync)
-        return;
-    if (!tried) {
-        HMODULE dwm = LoadLibraryA("dwmapi.dll");
-        tried = 1;
-        if (dwm)
-            pDwmFlush = (HRESULT (WINAPI *)(void))GetProcAddress(dwm, "DwmFlush");
-    }
-    if (pDwmFlush)
-        pDwmFlush();
-}
-
 /* ---- window procedure -------------------------------------------------- */
 
 static LPARAM MapMouse(LPARAM lp)
 {
     int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
-    int vw = g_view.right - g_view.left, vh = g_view.bottom - g_view.top;
+    const RECT *v = &g_layout.viewClient;
+    int vw = v->right - v->left, vh = v->bottom - v->top;
     if (vw <= 0 || vh <= 0)
         return lp;
-    x = MulDiv(x - g_view.left, g_gameW, vw);
-    y = MulDiv(y - g_view.top, g_gameH, vh);
+    x = MulDiv(x - v->left, g_gameW, vw);
+    y = MulDiv(y - v->top, g_gameH, vh);
     if (x < 0) x = 0; else if (x >= g_gameW) x = g_gameW - 1;
     if (y < 0) y = 0; else if (y >= g_gameH) y = g_gameH - 1;
     return MAKELPARAM(x, y);
@@ -327,8 +284,7 @@ static LRESULT CALLBACK RF_WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         r = CallWindowProcA(g_gameProc, h, msg, wp, lp);
         ValidateRect(h, NULL);
         RF_BorderInvalidate();
-        if (g_last)
-            RF_Present(g_last);
+        RF_Repaint();
         return r;
 
     case WM_DISPLAYCHANGE:
@@ -362,8 +318,8 @@ static LRESULT CALLBACK RF_WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             RF_Log("Game window destroyed");
             g_hwnd = NULL;
             g_gameProc = NULL;
-            g_clientW = g_clientH = 0;
-            g_pending = g_last = NULL;
+            ZeroMemory(&g_layout, sizeof(g_layout));
+            RF_PresentShutdown();
             RF_BorderFree();
         }
         return CallWindowProcA(proc, h, msg, wp, lp);
@@ -523,9 +479,10 @@ static BOOL WINAPI hk_GetMessageA(LPMSG msg, HWND hwnd, UINT a, UINT b)
 /* Game pixels -> real screen pixels. */
 static void GameToScreen(LPPOINT p)
 {
-    int vw = g_view.right - g_view.left, vh = g_view.bottom - g_view.top;
-    p->x = g_view.left + MulDiv(p->x, vw, g_gameW);
-    p->y = g_view.top + MulDiv(p->y, vh, g_gameH);
+    const RECT *v = &g_layout.viewClient;
+    int vw = v->right - v->left, vh = v->bottom - v->top;
+    p->x = v->left + MulDiv(p->x, vw, g_gameW);
+    p->y = v->top + MulDiv(p->y, vh, g_gameH);
     ClientToScreen(g_hwnd, p);
 }
 

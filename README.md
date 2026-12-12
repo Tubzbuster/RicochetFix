@@ -11,7 +11,7 @@
                  Ricochet Lost Worlds
                  Ricochet Lost Worlds: Recharged
   Platform ..... Windows (PC), Wine / Proton / Steam Deck
-  Version ...... 0.2.0 
+  Version ...... 0.3.0 (in testing) 
   Author ....... tubzbuster & RicochetFix contributors
   License ...... MIT (see LICENSE and DISCLAIMER.md)
   Updated ...... 2026-10-14
@@ -46,6 +46,17 @@
 [RF00]                         VERSION HISTORY
 ================================================================================
 ```
+
+**v0.3.0 (in testing)**: Proper upscaling. A new GPU renderer (Direct3D 11)
+replaces the old GDI stretch:
+- `Scaling=fsr` (the new default) uses AMD FidelityFX Super Resolution 1.0,
+  an edge-aware upscale plus sharpening. `smooth` is now true bicubic and
+  `sharp` a clean pixel scaler.
+- `Resolution=` renders the game at exactly the size you pick. A size
+  bigger than your screen is supersampled.
+- `Sharpness=` tunes the FSR sharpening.
+- The ambient border is drawn on the GPU, so it's smoother.
+- If the GPU path can't start, it falls back to GDI automatically.
 
 **v0.2.0 (2026-10-15)**: Ambient borders. On widescreen monitors, the bars
 beside the 4:3 picture now show a soft, dimmed blur of the picture's own
@@ -218,7 +229,11 @@ so tell it to load ours. In Steam, set the game's launch options to:
   KEY              VALUES                              DEFAULT
   ---------------  ----------------------------------  -----------
   Mode             borderless / windowed / off         borderless
-  Scaling          smooth / sharp / integer / stretch  smooth
+  Scaling          fsr / smooth / sharp / integer /    fsr
+                   stretch
+  Sharpness        0 (off) .. 100, FSR sharpening      50
+  Resolution       desktop, or e.g. 2560x1440          desktop
+  Renderer         auto / gpu / gdi                    auto
   Border           ambient / black                    ambient
   WindowScale      0 = auto (~85% of screen), 1, 2..   0
   VSync            1 / 0                               1
@@ -246,9 +261,9 @@ call straight through to it. Once loaded, it hooks the engine:
      |
      |   draws its 800x600 frame into a *virtual* screen surface
      v
-   RicochetFix scales that frame into a borderless window
-   (4:3, black bars, smooth/sharp/integer), and maps the mouse back
-   from screen pixels to the game's 800x600 pixels.
+   RicochetFix upscales that frame on the GPU (FSR / bicubic / sharp)
+   into a borderless window, keeping the 4:3 shape, and maps the mouse
+   back from screen pixels to the game's 800x600 pixels.
 ```
 
 - **DirectDraw.** Exclusive fullscreen is turned into normal windowed
@@ -261,6 +276,14 @@ call straight through to it. Once loaded, it hooks the engine:
   loop, so coordinates are converted there, as they come out of the queue.
 - **Missing modes.** The classic 4:3 modes are added to the mode list if
   your monitor doesn't report them.
+- **Upscaling.** Each finished frame is copied out of the virtual screen
+  once and uploaded to the GPU. There it's upscaled with the chosen filter:
+  FSR 1.0 runs as two passes, EASU (edge-adaptive upscale) then RCAS
+  (sharpening). The shaders ship as source inside the DLL and are compiled
+  at startup by the HLSL compiler built into Windows 10/11. With
+  `Resolution=` the picture is rendered into a canvas of exactly that size,
+  which is then fitted to the window with mipmapped filtering. Without a
+  usable GPU, the GDI renderer takes over.
 
 Engine notes from the reverse engineering are in
 [docs/ENGINE-NOTES.md](docs/ENGINE-NOTES.md).
@@ -313,11 +336,16 @@ make dist       # -> build/RicochetFix-<version>.zip
   |-- src/
   |   |-- main.c ............ DllMain, finds the engine module
   |   |-- ddraw_hooks.c ..... fake fullscreen, virtual primary surface
-  |   |-- window.c .......... borderless/windowed, scaling, mouse mapping
+  |   |-- window.c .......... borderless/windowed, layout, mouse mapping
+  |   |-- present.c ......... frame capture, renderer choice, GDI renderer
+  |   |-- gpu.c ............. Direct3D 11 renderer (FSR, bicubic, canvas)
+  |   |-- border.c .......... ambient border images
   |   |-- proxy.c ........... forwards winmm/ddraw exports to the real DLL
   |   |-- iat.c ............. import table patching
   |   |-- config.c, log.c ... RicochetFix.ini and RicochetFix.log
   |   `-- *_exports.txt ..... export lists (tools/gen_proxy.py -> stubs)
+  |-- shaders/rf.hlsl ....... upscaling shaders (embedded into the DLL)
+  |-- tests/fakegame.c ...... stand-in DirectDraw game for testing
   |-- dist/README.txt ....... readme shipped in the release zip
   |-- docs/ENGINE-NOTES.md .. reverse engineering notes
   `-- game-files/ ........... PRIVATE ONLY: game binaries for analysis

@@ -19,19 +19,55 @@ static int ReadChoice(const char *ini, const char *sec, const char *key,
     return 0;
 }
 
+static const char *const g_scales[] = { "smooth", "sharp", "integer", "stretch", "fsr" };
+
+const char *RF_ScalingName(int scaling)
+{
+    return scaling >= 0 && scaling < 5 ? g_scales[scaling] : "?";
+}
+
+/* Resolution=2560x1440 (also 2560*1440 or 2560,1440); desktop/native/0 = off */
+static void ReadResolution(const char *ini)
+{
+    char val[64];
+    int w = 0, h = 0;
+    const char *p;
+
+    GetPrivateProfileStringA("Display", "Resolution", "desktop", val, sizeof(val), ini);
+    for (p = val; *p >= '0' && *p <= '9'; p++)
+        w = w * 10 + (*p - '0');
+    if (*p == 'x' || *p == 'X' || *p == '*' || *p == ',') {
+        for (p++; *p == ' '; p++)
+            ;
+        for (; *p >= '0' && *p <= '9'; p++)
+            h = h * 10 + (*p - '0');
+    }
+    if (w >= 320 && h >= 240 && w <= 16384 && h <= 16384) {
+        g_cfg.resW = w;
+        g_cfg.resH = h;
+    } else {
+        g_cfg.resW = g_cfg.resH = 0;   /* follow the window / desktop */
+    }
+}
+
 void RF_LoadConfig(void)
 {
     static const char *const modes[] = { "off", "borderless", "windowed" };
-    static const char *const scales[] = { "smooth", "sharp", "integer", "stretch" };
     static const char *const borders[] = { "black", "ambient" };
+    static const char *const renderers[] = { "auto", "gpu", "gdi" };
     char ini[MAX_PATH];
 
     lstrcpynA(ini, g_rfDir, MAX_PATH - 20);
     lstrcatA(ini, "RicochetFix.ini");
 
     g_cfg.mode        = ReadChoice(ini, "Display", "Mode", "borderless", modes, 3);
-    g_cfg.scaling     = ReadChoice(ini, "Display", "Scaling", "smooth", scales, 4);
+    g_cfg.scaling     = ReadChoice(ini, "Display", "Scaling", "fsr", g_scales, 5);
     g_cfg.border      = ReadChoice(ini, "Display", "Border", "ambient", borders, 2);
+    g_cfg.renderer    = ReadChoice(ini, "Display", "Renderer", "auto", renderers, 3);
+    ReadResolution(ini);
+    g_cfg.sharpness   = GetPrivateProfileIntA("Display", "Sharpness", 50, ini);
+    if (g_cfg.sharpness < 0) g_cfg.sharpness = 0;
+    if (g_cfg.sharpness > 100) g_cfg.sharpness = 100;
     g_cfg.windowScale = GetPrivateProfileIntA("Display", "WindowScale", 0, ini);
     g_cfg.vsync       = GetPrivateProfileIntA("Display", "VSync", 1, ini);
     g_cfg.clipCursor  = GetPrivateProfileIntA("Display", "ClipCursor", 1, ini);

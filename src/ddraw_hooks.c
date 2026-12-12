@@ -75,6 +75,98 @@ static const IDirectDrawSurfaceVtbl *SO(IDirectDrawSurface *s)
 HRESULT RF_SurfGetDC(IDirectDrawSurface *s, HDC *dc)    { return SO(s)->GetDC(s, dc); }
 HRESULT RF_SurfReleaseDC(IDirectDrawSurface *s, HDC dc) { return SO(s)->ReleaseDC(s, dc); }
 
+/* ---- frame capture ----------------------------------------------------- */
+
+/* Position and width of a colour mask, e.g. 0xF800 -> shift 11, 5 bits. */
+static void MaskInfo(DWORD m, int *shift, int *bits)
+{
+    *shift = *bits = 0;
+    if (!m)
+        return;
+    while (!(m & 1)) { m >>= 1; (*shift)++; }
+    while (m & 1)    { m >>= 1; (*bits)++; }
+}
+
+static DWORD Expand(DWORD px, DWORD mask, int shift, int bits)
+{
+    DWORD v = (px & mask) >> shift;
+    return bits >= 8 ? v >> (bits - 8) : (v * 255 + ((1u << bits) - 1) / 2) / ((1u << bits) - 1);
+}
+
+static DWORD ToRGB(DWORD px, const DDPIXELFORMAT *pf, const int *sh, const int *bi)
+{
+    return Expand(px, pf->dwRBitMask, sh[0], bi[0]) << 16 |
+           Expand(px, pf->dwGBitMask, sh[1], bi[1]) << 8 |
+           Expand(px, pf->dwBBitMask, sh[2], bi[2]);
+}
+
+/* Copy the frame out with one Lock (the virtual surfaces live in system
+ * memory, so this is a plain memory read). The original Lock/Unlock are
+ * used so our own Unlock hook doesn't schedule another present. */
+int RF_SurfRead(IDirectDrawSurface *s, DWORD *dst, int w, int h, int pitch)
+{
+    static DWORD *lut;                      /* 16-bit pixel -> 0x00RRGGBB */
+    static DWORD lutR, lutG, lutB;
+    DDSURFACEDESC d;
+    const DDPIXELFORMAT *pf = &d.ddpfPixelFormat;
+    int sh[3], bi[3], x, y, ok = 1;
+    DWORD bpp;
+
+    ZeroMemory(&d, sizeof(d));
+    d.dwSize = sizeof(d);
+    if (SO(s)->Lock(s, NULL, &d, DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR, NULL) != DD_OK)
+        return 0;
+    if ((int)d.dwWidth < w)  w = d.dwWidth;
+    if ((int)d.dwHeight < h) h = d.dwHeight;
+    bpp = pf->dwRGBBitCount;
+    MaskInfo(pf->dwRBitMask, &sh[0], &bi[0]);
+    MaskInfo(pf->dwGBitMask, &sh[1], &bi[1]);
+    MaskInfo(pf->dwBBitMask, &sh[2], &bi[2]);
+
+    if (!(pf->dwFlags & DDPF_RGB) || !bi[0] || !bi[1] || !bi[2]) {
+        ok = 0;                             /* palettised or unknown: caller uses GDI */
+    } else if (bpp == 32 && pf->dwRBitMask == 0xFF0000 && pf->dwGBitMask == 0xFF00 &&
+               pf->dwBBitMask == 0xFF) {
+        for (y = 0; y < h; y++)
+            CopyMemory(dst + (size_t)y * pitch, (BYTE *)d.lpSurface + (size_t)y * d.lPitch,
+                       (size_t)w * 4);
+    } else if (bpp == 16) {
+        if (!lut || lutR != pf->dwRBitMask || lutG != pf->dwGBitMask || lutB != pf->dwBBitMask) {
+            if (!lut)
+                lut = (DWORD *)HeapAlloc(GetProcessHeap(), 0, 65536 * sizeof(DWORD));
+            if (lut) {
+                for (x = 0; x < 65536; x++)
+                    lut[x] = ToRGB((DWORD)x, pf, sh, bi);
+                lutR = pf->dwRBitMask; lutG = pf->dwGBitMask; lutB = pf->dwBBitMask;
+            }
+        }
+        if (!lut) {
+            ok = 0;
+        } else {
+            for (y = 0; y < h; y++) {
+                const WORD *src = (const WORD *)((BYTE *)d.lpSurface + (size_t)y * d.lPitch);
+                DWORD *out = dst + (size_t)y * pitch;
+                for (x = 0; x < w; x++)
+                    out[x] = lut[src[x]];
+            }
+        }
+    } else if (bpp == 24 || bpp == 32) {
+        int step = bpp / 8;
+        for (y = 0; y < h; y++) {
+            const BYTE *src = (const BYTE *)d.lpSurface + (size_t)y * d.lPitch;
+            DWORD *out = dst + (size_t)y * pitch;
+            for (x = 0; x < w; x++, src += step) {
+                DWORD px = src[0] | src[1] << 8 | src[2] << 16 | (step == 4 ? (DWORD)src[3] << 24 : 0);
+                out[x] = ToRGB(px, pf, sh, bi);
+            }
+        }
+    } else {
+        ok = 0;
+    }
+    SO(s)->Unlock(s, d.lpSurface);
+    return ok;
+}
+
 static int IsEngineDD(IDirectDraw *dd)
 {
     int i;
